@@ -51,3 +51,4 @@ infra/data/
 
 # Storybook
 storybook-static/
+docker/
