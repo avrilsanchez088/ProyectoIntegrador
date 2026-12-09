@@ -4,7 +4,9 @@ import createNextIntlPlugin from 'next-intl/plugin';
 const withNextIntl = createNextIntlPlugin('./src/i18n/request.ts');
 
 // URL de la API desplegada (Render). Si no está definida (dev local), no se aplica el rewrite.
-const apiProxyTarget = process.env.API_PROXY_TARGET;
+const apiProxyTarget =
+  process.env.API_PROXY_TARGET ??
+  (process.env.VERCEL ? 'https://proyectointegrador-06gm.onrender.com' : undefined);
 
 const config: NextConfig = {
   reactStrictMode: true,
