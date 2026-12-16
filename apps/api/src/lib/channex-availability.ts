@@ -4,10 +4,9 @@
  */
 
 import { sql } from '@impacto/db';
-import type { createDb } from '@impacto/db';
 import { logger } from '../logger.js';
 import { channexAdapter } from './sync-adapters/channex.js';
-type Database = ReturnType<typeof createDb>;
+import { withTenantContext } from './tenant-db.js';
 
 /**
  * Genera un array de fechas YYYY-MM-DD entre checkIn y checkOut (exclusive).
@@ -34,21 +33,22 @@ function dateRange(checkIn: Date, checkOut: Date): string[] {
  */
 export async function syncAvailabilityToChannex(params: {
   unitId: string;
+  organizationId: string;
   checkIn: Date;
   checkOut: Date;
   availability: 0 | 1;
-  rootDb: Database;
 }): Promise<void> {
-  const { unitId, checkIn, checkOut, availability, rootDb } = params;
+  const { unitId, organizationId, checkIn, checkOut, availability } = params;
 
   // Buscar el mapeo de la unidad en Channex.
-  const mapping = (await rootDb.execute(
-    sql`
+  const mapping = (await withTenantContext(organizationId, (tx) =>
+    tx.execute(sql`
       SELECT channex_property_id, channex_room_type_id
       FROM channex_unit_mappings
       WHERE unit_id = ${unitId}
+        AND organization_id = ${organizationId}
       LIMIT 1
-    `,
+    `),
   )) as unknown as { channex_property_id: string; channex_room_type_id: string }[];
 
   if (!mapping || mapping.length === 0) {
