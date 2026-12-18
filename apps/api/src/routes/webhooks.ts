@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { withTenantContext } from '../lib/tenant-db.js';
 import { logger } from '../logger.js';
 import { rateLimit } from '../middleware/rate-limit.js';
 
@@ -162,24 +163,38 @@ webhooksRouter.post('/channex', async (c) => {
           SELECT organization_id, property_id
           FROM channex_property_mappings
           WHERE channex_property_id = ${propertyId}
-          LIMIT 1
+          LIMIT 2
         `)) as unknown as { organization_id: string; property_id: string }[];
 
-        if (!propertyMapping[0]) {
+        const propertyAssociation = propertyMapping[0];
+        if (!propertyAssociation) {
           logger.warn({ propertyId }, '⚠️ [channex] property no encontrada en Impacto');
           await channexAdapter.ackBookingRevision(revisionId);
           return;
         }
 
-        const orgId = propertyMapping[0].organization_id;
+        if (propertyMapping.length > 1) {
+          logger.error(
+            { propertyId, associations: propertyMapping.length },
+            '❌ [channex] asociación de propiedad ambigua',
+          );
+          await channexAdapter.ackBookingRevision(revisionId);
+          return;
+        }
+
+        const orgId = propertyAssociation.organization_id;
 
         // 3. Buscar unit_id por room_type_id de Channex.
         const roomTypeId = revision.rooms?.[0]?.room_type_id;
-        const unitMapping = (await rootDb.execute(sql`
-          SELECT unit_id FROM channex_unit_mappings
-          WHERE channex_room_type_id = ${roomTypeId}
-          LIMIT 1
-        `)) as unknown as { unit_id: string }[];
+        const unitMapping = (await withTenantContext(orgId, (tx) =>
+          tx.execute(sql`
+            SELECT unit_id FROM channex_unit_mappings
+            WHERE channex_room_type_id = ${roomTypeId}
+              AND channex_property_id = ${propertyId}
+              AND organization_id = ${orgId}
+            LIMIT 1
+          `),
+        )) as unknown as { unit_id: string }[];
 
         if (!unitMapping[0]) {
           logger.warn({ roomTypeId }, '⚠️ [channex] unit no encontrada en Impacto');
@@ -208,15 +223,17 @@ webhooksRouter.post('/channex', async (c) => {
           // Liberar disponibilidad.
           await syncAvailabilityToChannex({
             unitId,
+            organizationId: orgId,
             checkIn,
             checkOut,
             availability: 1,
-            rootDb,
           });
         } else {
           const existing = (await rootDb.execute(sql`
             SELECT id, check_in, check_out FROM bookings
-            WHERE external_id = ${revision.booking_id} LIMIT 1
+            WHERE external_id = ${revision.booking_id}
+              AND organization_id = ${orgId}
+            LIMIT 1
           `)) as unknown as { id: string; check_in: Date; check_out: Date }[];
 
           if (!existing[0]) {
@@ -249,10 +266,10 @@ webhooksRouter.post('/channex', async (c) => {
 
             await syncAvailabilityToChannex({
               unitId,
+              organizationId: orgId,
               checkIn,
               checkOut,
               availability: 0,
-              rootDb,
             });
           } else if (event === 'booking_modification') {
             // Modificación — actualizar fechas y recalcular disponibilidad.
@@ -276,17 +293,17 @@ webhooksRouter.post('/channex', async (c) => {
             // Liberar fechas viejas y bloquear fechas nuevas.
             await syncAvailabilityToChannex({
               unitId,
+              organizationId: orgId,
               checkIn: oldCheckIn,
               checkOut: oldCheckOut,
               availability: 1,
-              rootDb,
             });
             await syncAvailabilityToChannex({
               unitId,
+              organizationId: orgId,
               checkIn,
               checkOut,
               availability: 0,
-              rootDb,
             });
           } else {
             logger.info(

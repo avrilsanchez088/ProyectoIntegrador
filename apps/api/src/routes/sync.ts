@@ -3,6 +3,7 @@ import { SYNC_PROVIDERS, findSyncProvider } from '@impacto/shared';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { env } from '../env.js';
+import { logger } from '../logger.js';
 import {
   type AppEnv,
   getActiveOrgId,
@@ -94,6 +95,95 @@ syncRouter.get('/', async (c) => {
 
 syncRouter.get('/providers', (c) => {
   return c.json({ data: SYNC_PROVIDERS });
+});
+
+syncRouter.post('/channex/iframe-token', async (c) => {
+  const db = getTenantDb(c);
+  const orgId = getActiveOrgId(c);
+
+  // Buscar la propiedad Channex vinculada a la organización.
+  const propertyMapping = await db.execute<{ channex_property_id: string }>(sql`
+    SELECT channex_property_id
+    FROM channex_property_mappings
+    WHERE organization_id = ${orgId}
+    ORDER BY created_at
+    LIMIT 1
+  `);
+
+  const propertyId = propertyMapping[0]?.channex_property_id;
+
+  if (!propertyId) {
+    return c.json(
+      {
+        error: 'no_property',
+        message: 'Primero creá una propiedad en Impacto.',
+      },
+      400,
+    );
+  }
+
+  try {
+    // Solicitar un token de un solo uso a Channex.
+    const response = await fetch(`${env.CHANNEX_BASE_URL}/auth/one_time_token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'user-api-key': env.CHANNEX_API_KEY,
+      },
+      body: JSON.stringify({
+        one_time_token: {
+          property_id: propertyId,
+          username: orgId,
+        },
+      }),
+    });
+
+    if (!response.ok) {
+      logger.error(
+        { status: response.status, propertyId },
+        '[channex] iframe token request failed',
+      );
+
+      return c.json(
+        {
+          error: 'channex_error',
+          message: 'No pudimos conectar con Channex.',
+        },
+        502,
+      );
+    }
+
+    const tokenResponse = z
+      .object({
+        data: z.object({
+          token: z.string().min(1),
+        }),
+      })
+      .safeParse(await response.json());
+
+    if (!tokenResponse.success) {
+      logger.error({ propertyId }, '[channex] invalid iframe token response');
+      return c.json({ error: 'no_token' }, 502);
+    }
+
+    return c.json({
+      data: {
+        token: tokenResponse.data.data.token,
+        propertyId,
+        iframeBaseUrl: env.CHANNEX_BASE_URL.replace('/api/v1', ''),
+      },
+    });
+  } catch (err) {
+    logger.error({ err, propertyId }, '[channex] iframe token request failed');
+
+    return c.json(
+      {
+        error: 'channex_unavailable',
+        message: 'No se pudo contactar con Channex.',
+      },
+      502,
+    );
+  }
 });
 
 syncRouter.post('/:providerKey', async (c) => {

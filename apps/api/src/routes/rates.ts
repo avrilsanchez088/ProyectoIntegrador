@@ -3,6 +3,7 @@ import { createRateSchema, updateRateSchema } from '@impacto/shared';
 import { Hono } from 'hono';
 import { handle304, tableEtag } from '../lib/etag.js';
 import { channexAdapter } from '../lib/sync-adapters/channex.js';
+import { withTenantContext } from '../lib/tenant-db.js';
 import { logger } from '../logger.js';
 import {
   type AppEnv,
@@ -58,14 +59,27 @@ ratesRouter.post('/', async (c) => {
   if (created) {
     (async () => {
       try {
-        const { createDb } = await import('@impacto/db');
-        const rootDb = createDb(process.env.DATABASE_URL ?? '');
-        // Buscar la temporada para obtener fechas.
-        const seasons = (await rootDb.execute(sql`
-          SELECT start_date, end_date FROM seasons
-          WHERE id = ${created.seasonId}
-          LIMIT 1
-        `)) as unknown as { start_date: string; end_date: string }[];
+        const { seasons, unitMapping } = await withTenantContext(orgId, async (tx) => {
+          const seasons = (await tx.execute(sql`
+            SELECT start_date, end_date FROM seasons
+            WHERE id = ${created.seasonId}
+              AND organization_id = ${orgId}
+            LIMIT 1
+          `)) as unknown as { start_date: string; end_date: string }[];
+
+          const unitMapping = (await tx.execute(sql`
+            SELECT channex_property_id, channex_rate_plan_id
+            FROM channex_unit_mappings
+            WHERE unit_id = ${created.unitId}
+              AND organization_id = ${orgId}
+            LIMIT 1
+          `)) as unknown as {
+            channex_property_id: string;
+            channex_rate_plan_id: string;
+          }[];
+
+          return { seasons, unitMapping };
+        });
 
         if (!seasons[0]) {
           logger.warn({ seasonId: created.seasonId }, '⚠️ [channex] season no encontrada');
@@ -73,14 +87,6 @@ ratesRouter.post('/', async (c) => {
         }
 
         const { start_date, end_date } = seasons[0];
-
-        // Buscar el rate_plan_id de Channex para esta unidad.
-        const unitMapping = (await rootDb.execute(sql`
-          SELECT channex_property_id, channex_rate_plan_id
-          FROM channex_unit_mappings
-          WHERE unit_id = ${created.unitId}
-          LIMIT 1
-        `)) as unknown as { channex_property_id: string; channex_rate_plan_id: string }[];
 
         if (!unitMapping[0]) {
           logger.warn({ unitId: created.unitId }, '⚠️ [channex] unit mapping no encontrado');
