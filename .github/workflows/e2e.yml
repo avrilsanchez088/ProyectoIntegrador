@@ -62,7 +62,7 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Install Playwright browsers
-        run: pnpm --filter @impacto/web exec playwright install --with-deps chromium
+        run: pnpm --filter @impacto/web exec playwright install chromium
       - name: Bootstrap DB
         run: |
           PGPASSWORD=impacto_test psql -h localhost -p 5433 -U impacto -d impacto_test \
