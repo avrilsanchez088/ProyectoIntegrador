@@ -85,6 +85,9 @@ jobs:
         env:
           PORT: '3101'
           CHANNEX_API_KEY: ci-placeholder
+          E2E_TEST_MODE: '1'
+          E2E_RATE_LIMIT_GLOBAL_MAX: '1000'
+          E2E_RATE_LIMIT_AUTH_MAX: '1000'
         run: |
           pnpm --filter @impacto/api exec tsx src/server.ts > /tmp/impacto-api.log 2>&1 &
           for attempt in $(seq 1 60); do

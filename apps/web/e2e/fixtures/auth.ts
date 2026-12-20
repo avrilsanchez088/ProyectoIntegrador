@@ -1,4 +1,4 @@
-import { type Page, test as base } from '@playwright/test';
+import { type APIResponse, type Page, test as base } from '@playwright/test';
 
 const API_URL = process.env.PLAYWRIGHT_API_URL ?? 'http://localhost:3101';
 const WEB_ORIGIN = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:3100';
@@ -13,6 +13,14 @@ interface SeededWorkspace {
   orgId: string;
   orgName: string;
   user: TestUser;
+}
+
+async function assertSuccessfulResponse(operation: string, response: APIResponse): Promise<void> {
+  if (response.ok()) return;
+
+  const retryAfter = response.status() === 429 ? response.headers()['retry-after'] : undefined;
+  const retryInfo = retryAfter ? ` (Retry-After: ${retryAfter}s)` : '';
+  throw new Error(`${operation} failed: ${response.status()}${retryInfo} ${await response.text()}`);
 }
 
 async function createTestUser(page: Page): Promise<TestUser> {
@@ -32,9 +40,7 @@ async function createTestUser(page: Page): Promise<TestUser> {
     },
   });
 
-  if (!res.ok()) {
-    throw new Error(`sign-up failed: ${res.status()} ${await res.text()}`);
-  }
+  await assertSuccessfulResponse('sign-up/email', res);
 
   return user;
 }
@@ -51,9 +57,7 @@ async function createTestWorkspace(page: Page, user: TestUser): Promise<SeededWo
     data: { name: orgName, slug },
   });
 
-  if (!res.ok()) {
-    throw new Error(`create org failed: ${res.status()} ${await res.text()}`);
-  }
+  await assertSuccessfulResponse('organization/create', res);
 
   const body = (await res.json()) as {
     id?: string;
@@ -70,11 +74,7 @@ async function createTestWorkspace(page: Page, user: TestUser): Promise<SeededWo
     data: { organizationId: orgId },
   });
 
-  if (!activeRes.ok()) {
-    throw new Error(
-      `set active organization failed: ${activeRes.status()} ${await activeRes.text()}`,
-    );
-  }
+  await assertSuccessfulResponse('organization/set-active', activeRes);
 
   return { orgId, orgName, user };
 }
