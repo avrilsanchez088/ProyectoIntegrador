@@ -41,7 +41,7 @@ export const apiEnvSchema = sharedEnvSchema
     // Channex white-label — credenciales propias de Impacto (no del tenant).
     CHANNEX_API_KEY: z.string().min(1, 'CHANNEX_API_KEY es requerida'),
     CHANNEX_BASE_URL: z.string().url().default('https://staging.channex.io/api/v1'),
-    CHANNEX_WEBHOOK_SECRET: z.string().optional(),
+    CHANNEX_WEBHOOK_SECRET: z.string().min(1).optional(),
   })
   .superRefine((config, ctx) => {
     const hasE2eRateLimitOverride =
@@ -64,6 +64,14 @@ export const apiEnvSchema = sharedEnvSchema
         code: z.ZodIssueCode.custom,
         path: ['E2E_TEST_MODE'],
         message: 'E2E rate limit overrides require E2E_TEST_MODE=1',
+      });
+    }
+
+    if (config.NODE_ENV === 'production' && !config.CHANNEX_WEBHOOK_SECRET) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['CHANNEX_WEBHOOK_SECRET'],
+        message: 'CHANNEX_WEBHOOK_SECRET is required in production',
       });
     }
   });

@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { apiEnvSchema } from './env.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+let apiEnvSchema: typeof import('./env.js').apiEnvSchema;
 
 const requiredEnvironment = {
   DATABASE_URL: 'postgres://localhost:5432/impacto',
@@ -13,6 +14,21 @@ const requiredEnvironment = {
 };
 
 describe('API environment validation', () => {
+  beforeAll(async () => {
+    for (const [key, value] of Object.entries({
+      ...requiredEnvironment,
+      NODE_ENV: 'test',
+    })) {
+      vi.stubEnv(key, value);
+    }
+
+    ({ apiEnvSchema } = await import('./env.js'));
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('rejects E2E rate limit configuration in production', () => {
     const withMode = apiEnvSchema.safeParse({
       ...requiredEnvironment,
@@ -42,5 +58,25 @@ describe('API environment validation', () => {
     });
 
     expect(result.success).toBe(true);
+  });
+
+  it('requires the Channex webhook secret in production but not in development', () => {
+    const productionWithoutSecret = apiEnvSchema.safeParse({
+      ...requiredEnvironment,
+      NODE_ENV: 'production',
+    });
+    const productionWithSecret = apiEnvSchema.safeParse({
+      ...requiredEnvironment,
+      NODE_ENV: 'production',
+      CHANNEX_WEBHOOK_SECRET: 'webhook-secret',
+    });
+    const developmentWithoutSecret = apiEnvSchema.safeParse({
+      ...requiredEnvironment,
+      NODE_ENV: 'development',
+    });
+
+    expect(productionWithoutSecret.success).toBe(false);
+    expect(productionWithSecret.success).toBe(true);
+    expect(developmentWithoutSecret.success).toBe(true);
   });
 });

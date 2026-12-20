@@ -121,6 +121,11 @@ webhooksRouter.post('/channex', async (c) => {
   const secret = process.env.CHANNEX_WEBHOOK_SECRET;
   const givenSecret = c.req.header('x-channex-webhook-secret');
 
+  if (!secret && process.env.NODE_ENV === 'production') {
+    logger.error('CHANNEX_WEBHOOK_SECRET is required in production');
+    return c.json({ error: 'webhook_secret_not_configured' }, 503);
+  }
+
   if (secret && givenSecret !== secret) {
     logger.warn('channex webhook secret mismatch');
     return c.json({ error: 'invalid_secret' }, 401);
@@ -135,191 +140,334 @@ webhooksRouter.post('/channex', async (c) => {
   logger.info({ event, propertyId }, '📩 [channex] webhook received');
 
   if (
-    event === 'booking_new' ||
-    event === 'booking_modification' ||
-    event === 'booking_cancellation' ||
-    event === 'non_acked_booking'
+    !['booking_new', 'booking_modification', 'booking_cancellation', 'non_acked_booking'].includes(
+      event,
+    )
   ) {
-    const revisionId = payload.payload?.revision_id ?? payload.payload?.booking_revision_id;
+    return c.json({ received: true });
+  }
 
-    if (!revisionId) {
-      logger.warn({ event, payload }, '⚠️ [channex] sin revision_id en payload');
-      return c.json({ received: true });
+  const revisionId = payload.payload?.revision_id ?? payload.payload?.booking_revision_id;
+  if (typeof revisionId !== 'string' || !revisionId) {
+    logger.warn({ event }, '⚠️ [channex] sin revision_id en payload');
+    return c.json({ error: 'missing_revision_id' }, 400);
+  }
+  if (typeof propertyId !== 'string' || !propertyId) {
+    return c.json({ error: 'missing_property_id' }, 400);
+  }
+
+  try {
+    const { createDb, sql } = await import('@impacto/db');
+    const { channexAdapter } = await import('../lib/sync-adapters/channex.js');
+    const { syncAvailabilityToChannex } = await import('../lib/channex-availability.js');
+    const rootDb = createDb(process.env.DATABASE_URL ?? '');
+
+    const revision = await channexAdapter.getBookingRevision(revisionId);
+    if (!revision?.booking_id) {
+      throw new Error('Channex booking revision is missing booking_id');
     }
 
-    (async () => {
-      try {
-        const { createDb } = await import('@impacto/db');
-        const { sql } = await import('@impacto/db');
-        const { channexAdapter } = await import('../lib/sync-adapters/channex.js');
-        const { syncAvailabilityToChannex } = await import('../lib/channex-availability.js');
-        const rootDb = createDb(process.env.DATABASE_URL ?? '');
+    const propertyMappings = (await rootDb.execute(sql`
+      SELECT organization_id, property_id
+      FROM channex_property_mappings
+      WHERE channex_property_id = ${propertyId}
+      LIMIT 2
+    `)) as unknown as { organization_id: string; property_id: string }[];
 
-        // 1. Pull del booking revision completo desde Channex.
-        const revision = await channexAdapter.getBookingRevision(revisionId);
+    const propertyMapping = propertyMappings[0];
+    if (propertyMappings.length !== 1 || !propertyMapping) {
+      const error =
+        propertyMappings.length === 0 ? 'property_mapping_not_found' : 'ambiguous_property_mapping';
+      logger.warn({ propertyId, matches: propertyMappings.length }, error);
+      return c.json({ error }, 409);
+    }
 
-        // 2. Buscar tenant por channex_property_id.
-        const propertyMapping = (await rootDb.execute(sql`
-          SELECT organization_id, property_id
-          FROM channex_property_mappings
-          WHERE channex_property_id = ${propertyId}
-          LIMIT 2
-        `)) as unknown as { organization_id: string; property_id: string }[];
+    const { organization_id: organizationId } = propertyMapping;
+    const isCancellation = event === 'booking_cancellation' || revision.status === 'cancelled';
+    const existingBookingState = (await withTenantContext(organizationId, (tx) =>
+      tx.execute(sql`
+        SELECT id, status, unit_id, check_in, check_out
+        FROM bookings
+        WHERE organization_id = ${organizationId}
+          AND source = 'channex'
+          AND external_id = ${revision.booking_id}
+        LIMIT 1
+      `),
+    )) as unknown as {
+      id: string;
+      status: string;
+      unit_id: string;
+      check_in: Date | string;
+      check_out: Date | string;
+    }[];
 
-        const propertyAssociation = propertyMapping[0];
-        if (!propertyAssociation) {
-          logger.warn({ propertyId }, '⚠️ [channex] property no encontrada en Impacto');
-          await channexAdapter.ackBookingRevision(revisionId);
-          return;
-        }
+    // Channex provides an opaque revision ID, not an ordered version Impacto can compare.
+    // Therefore cancellation is terminal unless a future reliable version signal is added.
+    if (existingBookingState[0]?.status === 'cancelled') {
+      if (isCancellation) {
+        await syncAvailabilityToChannex({
+          unitId: existingBookingState[0].unit_id,
+          organizationId,
+          checkIn: new Date(existingBookingState[0].check_in),
+          checkOut: new Date(existingBookingState[0].check_out),
+          availability: 1,
+        });
+      }
+      await channexAdapter.ackBookingRevision(revisionId);
+      return c.json({
+        received: true,
+        ignored: 'cancelled_booking',
+        duplicate: isCancellation,
+      });
+    }
 
-        if (propertyMapping.length > 1) {
-          logger.error(
-            { propertyId, associations: propertyMapping.length },
-            '❌ [channex] asociación de propiedad ambigua',
-          );
-          await channexAdapter.ackBookingRevision(revisionId);
-          return;
-        }
+    const roomTypeId = revision.rooms?.[0]?.room_type_id;
+    if (!roomTypeId) {
+      logger.warn({ revisionId }, 'Channex revision has no room_type_id');
+      return c.json({ error: 'missing_room_type_mapping' }, 409);
+    }
 
-        const orgId = propertyAssociation.organization_id;
+    const unitMappings = (await withTenantContext(organizationId, (tx) =>
+      tx.execute(sql`
+        SELECT unit_id
+        FROM channex_unit_mappings
+        WHERE channex_room_type_id = ${roomTypeId}
+          AND channex_property_id = ${propertyId}
+          AND organization_id = ${organizationId}
+        LIMIT 2
+      `),
+    )) as unknown as { unit_id: string }[];
 
-        // 3. Buscar unit_id por room_type_id de Channex.
-        const roomTypeId = revision.rooms?.[0]?.room_type_id;
-        const unitMapping = (await withTenantContext(orgId, (tx) =>
-          tx.execute(sql`
-            SELECT unit_id FROM channex_unit_mappings
-            WHERE channex_room_type_id = ${roomTypeId}
-              AND channex_property_id = ${propertyId}
-              AND organization_id = ${orgId}
-            LIMIT 1
-          `),
-        )) as unknown as { unit_id: string }[];
+    const unitMapping = unitMappings[0];
+    if (unitMappings.length !== 1 || !unitMapping) {
+      const error = unitMappings.length === 0 ? 'unit_mapping_not_found' : 'ambiguous_unit_mapping';
+      logger.warn({ roomTypeId, organizationId, matches: unitMappings.length }, error);
+      return c.json({ error }, 409);
+    }
 
-        if (!unitMapping[0]) {
-          logger.warn({ roomTypeId }, '⚠️ [channex] unit no encontrada en Impacto');
-          await channexAdapter.ackBookingRevision(revisionId);
-          return;
-        }
+    const unitId = unitMapping.unit_id;
+    const checkIn = new Date(revision.arrival_date);
+    const checkOut = new Date(revision.departure_date);
+    const amount = Number.parseFloat(revision.amount ?? '0');
+    if (!Number.isFinite(amount)) {
+      throw new Error('Channex booking revision has an invalid amount');
+    }
+    const totalCents = Math.round(amount * 100);
+    const isModification = event === 'booking_modification' && !isCancellation;
 
-        const unitId = unitMapping[0].unit_id;
-        const checkIn = new Date(revision.arrival_date);
-        const checkOut = new Date(revision.departure_date);
-        const isCancellation = event === 'booking_cancellation' || revision.status === 'cancelled';
+    const bookingResult = await withTenantContext(organizationId, async (tx) => {
+      if (isCancellation || isModification) {
+        const existing = (await tx.execute(sql`
+          SELECT id, status, check_in, check_out
+          FROM bookings
+          WHERE organization_id = ${organizationId}
+            AND source = 'channex'
+            AND external_id = ${revision.booking_id}
+          LIMIT 1
+          FOR UPDATE
+        `)) as unknown as {
+          id: string;
+          status: string;
+          check_in: Date | string;
+          check_out: Date | string;
+        }[];
 
-        // 4. Procesar según tipo de evento.
+        if (!existing[0]) return { kind: 'missing' as const };
+
         if (isCancellation) {
-          await rootDb.execute(sql`
+          if (existing[0].status === 'cancelled') {
+            return {
+              kind: 'already_cancelled' as const,
+              oldCheckIn: existing[0].check_in,
+              oldCheckOut: existing[0].check_out,
+            };
+          }
+
+          await tx.execute(sql`
             UPDATE bookings
             SET status = 'cancelled', cancelled_at = now(), updated_at = now()
-            WHERE external_id = ${revision.booking_id}
-              AND organization_id = ${orgId}
+            WHERE id = ${existing[0].id}
+              AND organization_id = ${organizationId}
+              AND source = 'channex'
+              AND external_id = ${revision.booking_id}
           `);
-          logger.info(
-            { bookingId: revision.booking_id },
-            '✅ [channex] booking cancelado en Impacto',
-          );
+          return {
+            kind: 'cancelled' as const,
+            oldCheckIn: existing[0].check_in,
+            oldCheckOut: existing[0].check_out,
+          };
+        }
 
-          // Liberar disponibilidad.
+        return {
+          kind: 'modified' as const,
+          id: existing[0].id,
+          oldCheckIn: existing[0].check_in,
+          oldCheckOut: existing[0].check_out,
+        };
+      }
+
+      const inserted = (await tx.execute(sql`
+        INSERT INTO bookings (
+          organization_id, unit_id, source, status,
+          check_in, check_out,
+          guest_name, guest_email, guest_phone,
+          total_cents, currency, external_id,
+          guests_count, code
+        ) VALUES (
+          ${organizationId}, ${unitId}, 'channex', 'confirmed',
+          ${revision.arrival_date}::timestamptz,
+          ${revision.departure_date}::timestamptz,
+          ${revision.customer?.name ?? 'Huésped'},
+          ${revision.customer?.email ?? null},
+          ${revision.customer?.phone ?? null},
+          ${totalCents},
+          ${revision.currency ?? 'USD'},
+          ${revision.booking_id},
+          1,
+          ${`CH-${revision.booking_id.slice(0, 8).toUpperCase()}`}
+        )
+        ON CONFLICT (organization_id, external_id)
+          WHERE source = 'channex' AND external_id IS NOT NULL
+        DO NOTHING
+        RETURNING id
+      `)) as unknown as { id: string }[];
+
+      return { kind: inserted[0] ? ('created' as const) : ('duplicate' as const) };
+    });
+
+    if (bookingResult.kind === 'missing') {
+      return c.json({ error: 'booking_not_found_for_update' }, 409);
+    }
+
+    if (bookingResult.kind === 'created' || bookingResult.kind === 'duplicate') {
+      await syncAvailabilityToChannex({
+        unitId,
+        organizationId,
+        checkIn,
+        checkOut,
+        availability: 0,
+      });
+      const currentState = (await withTenantContext(organizationId, (tx) =>
+        tx.execute(sql`
+          SELECT status
+          FROM bookings
+          WHERE organization_id = ${organizationId}
+            AND source = 'channex'
+            AND external_id = ${revision.booking_id}
+          LIMIT 1
+        `),
+      )) as unknown as { status: string }[];
+
+      if (currentState[0]?.status === 'cancelled') {
+        await syncAvailabilityToChannex({
+          unitId,
+          organizationId,
+          checkIn,
+          checkOut,
+          availability: 1,
+        });
+        await channexAdapter.ackBookingRevision(revisionId);
+        return c.json({ received: true, ignored: 'cancelled_booking' });
+      }
+    } else if (bookingResult.kind === 'modified') {
+      await syncAvailabilityToChannex({
+        unitId,
+        organizationId,
+        checkIn: new Date(bookingResult.oldCheckIn),
+        checkOut: new Date(bookingResult.oldCheckOut),
+        availability: 1,
+      });
+      await syncAvailabilityToChannex({
+        unitId,
+        organizationId,
+        checkIn,
+        checkOut,
+        availability: 0,
+      });
+      const updated = (await withTenantContext(organizationId, (tx) =>
+        tx.execute(sql`
+          UPDATE bookings
+          SET check_in = ${revision.arrival_date}::timestamptz,
+              check_out = ${revision.departure_date}::timestamptz,
+              total_cents = ${totalCents},
+              updated_at = now()
+          WHERE id = ${bookingResult.id}
+            AND organization_id = ${organizationId}
+            AND source = 'channex'
+            AND external_id = ${revision.booking_id}
+            AND status <> 'cancelled'
+            AND check_in = ${bookingResult.oldCheckIn}::timestamptz
+            AND check_out = ${bookingResult.oldCheckOut}::timestamptz
+          RETURNING id
+        `),
+      )) as unknown as { id: string }[];
+
+      if (!updated[0]) {
+        const currentState = (await withTenantContext(organizationId, (tx) =>
+          tx.execute(sql`
+            SELECT status, unit_id, check_in, check_out
+            FROM bookings
+            WHERE id = ${bookingResult.id}
+              AND organization_id = ${organizationId}
+              AND source = 'channex'
+              AND external_id = ${revision.booking_id}
+            LIMIT 1
+          `),
+        )) as unknown as {
+          status: string;
+          unit_id: string;
+          check_in: Date | string;
+          check_out: Date | string;
+        }[];
+
+        if (currentState[0]?.status === 'cancelled') {
           await syncAvailabilityToChannex({
             unitId,
-            organizationId: orgId,
+            organizationId,
             checkIn,
             checkOut,
             availability: 1,
           });
-        } else {
-          const existing = (await rootDb.execute(sql`
-            SELECT id, check_in, check_out FROM bookings
-            WHERE external_id = ${revision.booking_id}
-              AND organization_id = ${orgId}
-            LIMIT 1
-          `)) as unknown as { id: string; check_in: Date; check_out: Date }[];
-
-          if (!existing[0]) {
-            // Nueva reserva.
-            await rootDb.execute(sql`
-              INSERT INTO bookings (
-                organization_id, unit_id, source, status,
-                check_in, check_out,
-                guest_name, guest_email, guest_phone,
-                total_cents, currency, external_id,
-                guests_count, code
-              ) VALUES (
-                ${orgId}, ${unitId}, 'channex', 'confirmed',
-                ${revision.arrival_date}::timestamptz,
-                ${revision.departure_date}::timestamptz,
-                ${revision.customer?.name ?? 'Huésped'},
-                ${revision.customer?.email ?? null},
-                ${revision.customer?.phone ?? null},
-                ${Math.round(Number.parseFloat(revision.amount ?? '0') * 100)},
-                ${revision.currency ?? 'USD'},
-                ${revision.booking_id},
-                1,
-                ${`CH-${revision.booking_id.slice(0, 8).toUpperCase()}`}
-              )
-            `);
-            logger.info(
-              { bookingId: revision.booking_id, unitId },
-              '✅ [channex] booking guardado en Impacto',
-            );
-
-            await syncAvailabilityToChannex({
-              unitId,
-              organizationId: orgId,
-              checkIn,
-              checkOut,
-              availability: 0,
-            });
-          } else if (event === 'booking_modification') {
-            // Modificación — actualizar fechas y recalcular disponibilidad.
-            const oldCheckIn = new Date(existing[0].check_in);
-            const oldCheckOut = new Date(existing[0].check_out);
-
-            await rootDb.execute(sql`
-              UPDATE bookings
-              SET check_in = ${revision.arrival_date}::timestamptz,
-                  check_out = ${revision.departure_date}::timestamptz,
-                  total_cents = ${Math.round(Number.parseFloat(revision.amount ?? '0') * 100)},
-                  updated_at = now()
-              WHERE external_id = ${revision.booking_id}
-                AND organization_id = ${orgId}
-            `);
-            logger.info(
-              { bookingId: revision.booking_id },
-              '✅ [channex] booking modificado en Impacto',
-            );
-
-            // Liberar fechas viejas y bloquear fechas nuevas.
-            await syncAvailabilityToChannex({
-              unitId,
-              organizationId: orgId,
-              checkIn: oldCheckIn,
-              checkOut: oldCheckOut,
-              availability: 1,
-            });
-            await syncAvailabilityToChannex({
-              unitId,
-              organizationId: orgId,
-              checkIn,
-              checkOut,
-              availability: 0,
-            });
-          } else {
-            logger.info(
-              { bookingId: revision.booking_id },
-              '⚠️ [channex] booking ya existe, saltando',
-            );
-          }
+          await channexAdapter.ackBookingRevision(revisionId);
+          return c.json({ received: true, ignored: 'cancelled_booking' });
         }
 
-        // 5. ACK a Channex.
-        await channexAdapter.ackBookingRevision(revisionId);
-      } catch (err) {
-        logger.error({ err, event, revisionId }, '❌ [channex] error procesando webhook');
-      }
-    })();
-  }
+        await syncAvailabilityToChannex({
+          unitId,
+          organizationId,
+          checkIn,
+          checkOut,
+          availability: 1,
+        });
+        if (currentState[0]) {
+          await syncAvailabilityToChannex({
+            unitId: currentState[0].unit_id,
+            organizationId,
+            checkIn: new Date(currentState[0].check_in),
+            checkOut: new Date(currentState[0].check_out),
+            availability: 0,
+          });
+        }
 
-  return c.json({ received: true });
+        return c.json({ error: 'booking_changed_during_processing' }, 409);
+      }
+    } else if (bookingResult.kind === 'cancelled' || bookingResult.kind === 'already_cancelled') {
+      await syncAvailabilityToChannex({
+        unitId,
+        organizationId,
+        checkIn: new Date(bookingResult.oldCheckIn),
+        checkOut: new Date(bookingResult.oldCheckOut),
+        availability: 1,
+      });
+    }
+
+    await channexAdapter.ackBookingRevision(revisionId);
+    return c.json({
+      received: true,
+      duplicate: bookingResult.kind === 'duplicate' || bookingResult.kind === 'already_cancelled',
+    });
+  } catch (err) {
+    logger.error({ err, event, revisionId }, '❌ [channex] error procesando webhook');
+    return c.json({ error: 'processing_failed' }, 500);
+  }
 });

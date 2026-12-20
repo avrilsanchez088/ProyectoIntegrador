@@ -197,6 +197,13 @@
       "when": 1780900000000,
       "tag": "0027_channex_group_mappings",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1781000000000,
+      "tag": "0028_channex_booking_external_id",
+      "breakpoints": true
     }
   ]
 }

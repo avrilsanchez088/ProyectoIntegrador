@@ -55,9 +55,10 @@ export const bookings = pgTable(
      * - 'gcal'     : importada via Google Calendar
      * - 'manual'   : carga manual del staff en panel
      * - 'ical'     : iCal genérico (otros canales)
+     * - 'channex'  : reserva recibida por webhook de Channex
      */
     source: text('source', {
-      enum: ['direct', 'airbnb', 'booking', 'gcal', 'manual', 'ical'],
+      enum: ['direct', 'airbnb', 'booking', 'gcal', 'manual', 'ical', 'channex'],
     })
       .notNull()
       .default('direct'),
@@ -112,9 +113,10 @@ export const bookings = pgTable(
      */
     cancellationPolicySnapshot: jsonb('cancellation_policy_snapshot').notNull().default({}),
 
-    /** Si vino de iCal externo, su UID (para deduplicar al re-poll). */
+    /** Identificadores externos separados: iCal usa UID; Channex usa booking ID. */
     externalUid: text('external_uid'),
     externalCalendarId: uuid('external_calendar_id'),
+    externalId: text('external_id'),
 
     /** Notas internas del staff. */
     notes: text('notes'),
@@ -131,6 +133,9 @@ export const bookings = pgTable(
     uniqueIndex('bookings_external_uid_idx')
       .on(t.externalCalendarId, t.externalUid)
       .where(sql`external_uid IS NOT NULL`),
+    uniqueIndex('bookings_org_external_id_idx')
+      .on(t.organizationId, t.externalId)
+      .where(sql`source = 'channex' AND external_id IS NOT NULL`),
     index('bookings_unit_status_idx').on(t.unitId, t.status),
     index('bookings_unit_dates_idx').on(t.unitId, t.checkIn, t.checkOut),
     pgPolicy('tenant_isolation_select', {
