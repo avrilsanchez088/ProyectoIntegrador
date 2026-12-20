@@ -255,14 +255,12 @@ bookingsRouter.post('/', async (c) => {
     }
     // Sincronizar disponibilidad con Channex (best-effort).
     if (created && isActive) {
-      const { createDb } = await import('@impacto/db');
-      const rootDb = createDb(process.env.DATABASE_URL ?? '');
       syncAvailabilityToChannex({
         unitId: created.unitId,
+        organizationId: orgId,
         checkIn: created.checkIn,
         checkOut: created.checkOut,
         availability: 0,
-        rootDb,
       }).catch((err) => {
         logger.error({ err, bookingId: created.id }, '❌ [channex] sync availability failed');
       });
@@ -390,14 +388,12 @@ bookingsRouter.delete('/:id', async (c) => {
       .limit(1);
 
     if (booking[0]) {
-      const { createDb } = await import('@impacto/db');
-      const rootDb = createDb(process.env.DATABASE_URL ?? '');
       syncAvailabilityToChannex({
         unitId: booking[0].unitId,
+        organizationId: orgId,
         checkIn: booking[0].checkIn,
         checkOut: booking[0].checkOut,
         availability: 1,
-        rootDb,
       }).catch((err) => {
         logger.error({ err, bookingId: id }, '❌ [channex] sync availability on cancel failed');
       });

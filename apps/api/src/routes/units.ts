@@ -3,6 +3,7 @@ import { createUnitSchema, updateUnitSchema } from '@impacto/shared';
 import { Hono } from 'hono';
 import { handle304, tableEtag } from '../lib/etag.js';
 import { channexAdapter } from '../lib/sync-adapters/channex.js';
+import { withTenantContext } from '../lib/tenant-db.js';
 import { logger } from '../logger.js';
 import {
   type AppEnv,
@@ -75,11 +76,14 @@ unitsRouter.post('/', async (c) => {
       const rootDb = createDb(process.env.DATABASE_URL ?? '');
       try {
         // 1. Buscar el channex_property_id para la property de esta unidad.
-        const propertyMapping = await rootDb.execute<{ channex_property_id: string }>(sql`
-          SELECT channex_property_id FROM channex_property_mappings
-          WHERE property_id = ${created.propertyId}
-          LIMIT 1
-        `);
+        const propertyMapping = await withTenantContext(orgId, (tx) =>
+          tx.execute<{ channex_property_id: string }>(sql`
+            SELECT channex_property_id FROM channex_property_mappings
+            WHERE property_id = ${created.propertyId}
+              AND organization_id = ${orgId}
+            LIMIT 1
+          `),
+        );
 
         if (propertyMapping.length === 0) {
           logger.warn(

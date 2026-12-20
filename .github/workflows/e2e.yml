@@ -18,7 +18,7 @@ env:
 jobs:
   e2e:
     name: Playwright smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       postgres:
@@ -47,6 +47,7 @@ jobs:
       PUBLIC_WEB_URL: http://localhost:3100
       PUBLIC_API_URL: http://localhost:3101
       NEXT_PUBLIC_API_URL: http://localhost:3101
+      PLAYWRIGHT_API_URL: http://127.0.0.1:3101
       APP_MODE: demo
       CI: '1'
     steps:
@@ -61,7 +62,7 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Install Playwright browsers
-        run: pnpm --filter @impacto/web exec playwright install --with-deps chromium
+        run: pnpm --filter @impacto/web exec playwright install chromium
       - name: Bootstrap DB
         run: |
           PGPASSWORD=impacto_test psql -h localhost -p 5433 -U impacto -d impacto_test \
@@ -69,7 +70,34 @@ jobs:
                 CREATE EXTENSION IF NOT EXISTS pg_trgm; \
                 CREATE EXTENSION IF NOT EXISTS pgcrypto; \
                 CREATE EXTENSION IF NOT EXISTS btree_gist;"
+          PGPASSWORD=impacto_test psql -h localhost -p 5433 -U impacto -d impacto_test \
+            -c "CREATE ROLE impacto_app LOGIN; \
+                GRANT CONNECT ON DATABASE impacto_test TO impacto_app; \
+                GRANT USAGE ON SCHEMA public TO impacto_app; \
+                GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO impacto_app; \
+                GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO impacto_app; \
+                ALTER DEFAULT PRIVILEGES IN SCHEMA public \
+                  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO impacto_app; \
+                ALTER DEFAULT PRIVILEGES IN SCHEMA public \
+                  GRANT USAGE, SELECT ON SEQUENCES TO impacto_app;"
           pnpm db:migrate
+      - name: Start API
+        env:
+          PORT: '3101'
+          CHANNEX_API_KEY: ci-placeholder
+          E2E_TEST_MODE: '1'
+          E2E_RATE_LIMIT_GLOBAL_MAX: '1000'
+          E2E_RATE_LIMIT_AUTH_MAX: '1000'
+        run: |
+          pnpm --filter @impacto/api exec tsx src/server.ts > /tmp/impacto-api.log 2>&1 &
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3101/api/health > /dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          cat /tmp/impacto-api.log
+          exit 1
       - name: Run Playwright
         run: pnpm test:e2e
       - uses: actions/upload-artifact@v4

@@ -87,10 +87,29 @@ app.use('*', async (c, next) => {
 // Rate limit global por IP — protege endpoints públicos y autenticados (G1.12).
 // El feed iCal público comparte este bucket — el token es la auth, los headers
 // X-RateLimit-* permiten al canal externo respetar el límite.
-app.use('*', rateLimit({ windowMs: 60_000, max: 300 }));
+const e2eTestMode = env.E2E_TEST_MODE === '1';
+const globalRateLimitMax = e2eTestMode ? (env.E2E_RATE_LIMIT_GLOBAL_MAX ?? 300) : 300;
+const authRateLimitMax = e2eTestMode ? (env.E2E_RATE_LIMIT_AUTH_MAX ?? 30) : 30;
+const trustedProxyIps = env.TRUSTED_PROXY_IPS;
+
+app.use(
+  '*',
+  rateLimit({
+    windowMs: 60_000,
+    max: globalRateLimitMax,
+    trustedProxyIps,
+  }),
+);
 
 // Rate limit más estricto en endpoints de auth para evitar brute force.
-app.use('/api/auth/*', rateLimit({ windowMs: 60_000, max: 30 }));
+app.use(
+  '/api/auth/*',
+  rateLimit({
+    windowMs: 60_000,
+    max: authRateLimitMax,
+    trustedProxyIps,
+  }),
+);
 
 // Idempotency-Key cache para POSTs críticos (reservas, pagos). Aplica a
 // cualquier POST que envíe el header — opcional para el cliente.

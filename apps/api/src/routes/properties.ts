@@ -3,6 +3,7 @@ import { createPropertySchema, updatePropertySchema } from '@impacto/shared';
 import { Hono } from 'hono';
 import { handle304, tableEtag } from '../lib/etag.js';
 import { channexAdapter } from '../lib/sync-adapters/channex.js';
+import { withTenantContext } from '../lib/tenant-db.js';
 import { logger } from '../logger.js';
 import {
   type AppEnv,
@@ -59,11 +60,13 @@ propertiesRouter.post('/', async (c) => {
       const rootDb = createDb(process.env.DATABASE_URL ?? '');
       try {
         // 1. Buscar o crear el group de Channex para este workspace.
-        const existingGroup = await rootDb.execute<{ channex_group_id: string }>(sql`
-          SELECT channex_group_id FROM channex_group_mappings
-          WHERE organization_id = ${orgId}
-          LIMIT 1
-        `);
+        const existingGroup = await withTenantContext(orgId, (tx) =>
+          tx.execute<{ channex_group_id: string }>(sql`
+            SELECT channex_group_id FROM channex_group_mappings
+            WHERE organization_id = ${orgId}
+            LIMIT 1
+          `),
+        );
 
         let channexGroupId: string;
         if (existingGroup.length > 0) {
@@ -78,11 +81,13 @@ propertiesRouter.post('/', async (c) => {
             name: orgName,
           });
           channexGroupId = newGroupId;
-          await rootDb.execute(sql`
-            INSERT INTO channex_group_mappings (organization_id, channex_group_id)
-            VALUES (${orgId}, ${channexGroupId})
-            ON CONFLICT (organization_id) DO NOTHING
-          `);
+          await withTenantContext(orgId, (tx) =>
+            tx.execute(sql`
+              INSERT INTO channex_group_mappings (organization_id, channex_group_id)
+              VALUES (${orgId}, ${channexGroupId})
+              ON CONFLICT (organization_id) DO NOTHING
+            `),
+          );
           logger.info({ orgId, channexGroupId }, '✅ [channex] group creado');
         }
 
