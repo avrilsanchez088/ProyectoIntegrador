@@ -61,14 +61,20 @@ paymentsRouter.put('/account', requireOwnerOrAdmin, async (c) => {
 });
 
 paymentsRouter.post('/bookings/:id/link', requireOwnerOrAdmin, async (c) => {
+  const bookingId = c.req.param('id');
+
+  if (!bookingId) return c.json({ error: 'invalid_booking_id' }, 400);
+
   const db = getTenantDb(c);
   const orgId = getActiveOrgId(c);
   const [account] = await db.select().from(schema.paymentAccounts);
+
   if (!account) return c.json({ error: 'mercadopago_not_connected' }, 409);
+
   const [booking] = await db
     .select()
     .from(schema.bookings)
-    .where(eq(schema.bookings.id, c.req.param('id')));
+    .where(eq(schema.bookings.id, bookingId));
   if (!booking) return c.json({ error: 'not_found' }, 404);
   if (booking.status !== 'tentative') return c.json({ error: 'booking_not_tentative' }, 409);
 
