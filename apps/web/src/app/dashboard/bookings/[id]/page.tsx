@@ -113,6 +113,49 @@ function formatMoney(cents: number, currency: string): string {
   }
 }
 
+function PaymentLink({ bookingId }: { bookingId: string }) {
+  const [url, setUrl] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  async function generate() {
+    setLoading(true);
+    try {
+      const res = await api<{ data: { url: string } }>(`/api/payments/bookings/${bookingId}/link`, {
+        method: 'POST',
+      });
+      setUrl(res.data.url);
+    } catch {
+      toast.error('No se pudo generar. Revisá Mercado Pago en Cobros y tus permisos.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="mb-6 flex flex-wrap items-center gap-3">
+      <Button onClick={generate} disabled={loading || !!url}>
+        {loading ? 'Generando…' : 'Generar link de pago'}
+      </Button>
+      {url && (
+        <>
+          <a href={url} target="_blank" rel="noreferrer" className="break-all text-sm underline">
+            {url}
+          </a>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              navigator.clipboard.writeText(url).then(() => toast.success('Link copiado'))
+            }
+          >
+            Copiar
+          </Button>
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function BookingDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -276,6 +319,8 @@ export default function BookingDetailPage() {
           )}
         </div>
       </div>
+
+      {booking.status === 'tentative' && <PaymentLink bookingId={booking.id} />}
 
       <div className="grid gap-4 md:grid-cols-2">
         <Card>

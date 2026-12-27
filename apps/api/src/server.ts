@@ -21,7 +21,9 @@ import { gdprPublicRouter } from './routes/gdpr.js';
 import { healthRouter } from './routes/health.js';
 import { icalPublicRouter } from './routes/ical-public.js';
 import { mockRouter } from './routes/mock.js';
+import { mpWebhookRouter } from './routes/mp-webhook.js';
 import { notificationsRouter } from './routes/notifications.js';
+import { paymentsRouter } from './routes/payments.js';
 import { photosRouter } from './routes/photos.js';
 import { policiesRouter } from './routes/policies.js';
 import { propertiesRouter } from './routes/properties.js';
@@ -143,7 +145,9 @@ app.route('/ical', icalPublicRouter);
 // Public GDPR submission (rate-limited, anti-abuse en handler).
 app.route('/gdpr', gdprPublicRouter);
 // Webhooks de servicios externos (WhatsApp, MP, Stripe). Auth por firma HMAC.
+app.route('/api/webhooks/mp', mpWebhookRouter);
 app.route('/api/webhooks', webhooksRouter);
+app.route('/api/payments', paymentsRouter);
 
 // Endpoints de mock (iCal sintético, etc.) solo en demo mode (§1.4).
 if (env.APP_MODE === 'demo') {
