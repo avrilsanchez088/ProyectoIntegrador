@@ -16,6 +16,7 @@ import {
   CalendarClock,
   CalendarDays,
   Calendar as CalendarIcon,
+  CreditCard,
   FileText,
   Home,
   Loader2,
@@ -48,6 +49,7 @@ const NAV: NavItem[] = [
   { href: '/dashboard/properties', label: 'Propiedades', icon: Building2 },
   { href: '/dashboard/policies', label: 'Políticas', icon: FileText },
   { href: '/dashboard/team', label: 'Equipo', icon: Users },
+  { href: '/dashboard/settings/pagos', label: 'Pagos', icon: CreditCard },
 ];
 
 /**
